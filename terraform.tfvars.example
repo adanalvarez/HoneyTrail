@@ -1,0 +1,26 @@
+# Copy to terraform.tfvars (git-ignored) and adjust. Every setting is optional;
+# see variables.tf for the full list and descriptions.
+
+region      = "us-east-1"
+alert_email = "security-alerts@example.com"
+
+# Canaries (all on by default)
+enable_s3_canary       = true
+enable_dynamodb_canary = true
+enable_lambda_canary   = true
+
+# Names: change these so they fit your account's naming. The defaults are
+# public in this repository.
+s3_bucket_name_prefix = "customer-exports"
+dynamodb_table_name   = "CreditCardData"
+lambda_function_name  = "GetAccessKeyForBackups"
+trail_name            = "data-events-audit"
+name_prefix           = "security-audit"
+
+# Alerting
+alert_quiet_seconds = 30 # one email per caller session; lower = faster, more emails
+alert_on_tampering = true  # needs a trail logging management events (e.g. your organization trail)
+alert_on_recon     = false # read-only recon on the canaries; noisy with security scanners and every terraform plan
+
+# Set true only if no other trail in this region logs management events.
+trail_log_management_events = false

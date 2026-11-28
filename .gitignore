@@ -32,3 +32,9 @@ override.tf.json
 # Ignore CLI configuration files
 .terraformrc
 terraform.rc
+
+# HoneyTrail build output (generated per deployment, never commit)
+.build/
+canary-lambda/dist/config.json
+__pycache__/
+!tests/e2e/*.tfvars
