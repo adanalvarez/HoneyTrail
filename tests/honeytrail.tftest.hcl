@@ -40,6 +40,11 @@ mock_provider "aws" {
   }
 }
 
+override_resource {
+  target = aws_sqs_queue.buffer
+  values = { arn = "arn:aws:sqs:us-east-1:111122223333:security-audit-alert-events" }
+}
+
 mock_provider "local" {}
 mock_provider "archive" {}
 
@@ -76,20 +81,29 @@ run "defaults_deploy_all_canaries_with_formatter" {
     error_message = "Data-event rule does not match exactly the canary ARNs."
   }
   assert {
-    condition     = alltrue([for t in aws_cloudwatch_event_target.this : t.arn == aws_lambda_function.formatter[0].arn && length(t.input_transformer) == 0])
-    error_message = "With enrich_alerts, every rule must target the formatter Lambda without a transformer."
+    condition     = alltrue([for t in aws_cloudwatch_event_target.this : t.arn == aws_sqs_queue.buffer.arn && t.dead_letter_config[0].arn == aws_sqs_queue.dlq.arn])
+    error_message = "Every rule must feed the buffer queue, with the dead-letter queue for delivery failures."
   }
   assert {
-    condition     = alltrue([for t in aws_cloudwatch_event_target.this : t.dead_letter_config[0].arn == aws_sqs_queue.dlq.arn])
-    error_message = "Every target needs the dead-letter queue."
+    condition = (
+      aws_cloudwatch_event_rule.formatter_schedule.schedule_expression == "rate(1 minute)"
+      && aws_cloudwatch_event_target.formatter_schedule.arn == aws_lambda_function.formatter.arn
+      && aws_lambda_permission.formatter_schedule.source_arn == aws_cloudwatch_event_rule.formatter_schedule.arn
+      && aws_lambda_function.formatter.environment[0].variables.QUIET_SECONDS == "30"
+    )
+    error_message = "The formatter must run once a minute with a 30 s quiet period."
   }
   assert {
-    condition     = length(aws_lambda_permission.formatter) == length(aws_cloudwatch_event_rule.this)
-    error_message = "Each rule needs permission to invoke the formatter."
+    condition     = jsondecode(aws_sqs_queue.buffer.redrive_policy) == { deadLetterTargetArn = aws_sqs_queue.dlq.arn, maxReceiveCount = 10 }
+    error_message = "Events that keep failing must move to the dead-letter queue."
   }
   assert {
-    condition     = aws_lambda_function_event_invoke_config.formatter[0].destination_config[0].on_failure[0].destination == aws_sqs_queue.dlq.arn
-    error_message = "Formatter failures must go to the dead-letter queue."
+    condition     = !strcontains(aws_sns_topic_policy.alerts.policy, "events.amazonaws.com")
+    error_message = "Only the formatter (IAM) and the alarm may publish; EventBridge no longer does."
+  }
+  assert {
+    condition     = startswith(aws_lambda_function.formatter.environment[0].variables.TRAIL_LOGS, "s3://")
+    error_message = "The formatter needs the log location for the email footer."
   }
   assert {
     condition     = length(aws_sns_topic_subscription.email) == 1
@@ -121,13 +135,13 @@ run "defaults_deploy_all_canaries_with_formatter" {
   }
 }
 
-run "s3_only_without_formatter" {
+run "s3_only_no_quiet_period_no_email" {
   variables {
     enable_dynamodb_canary = false
     enable_lambda_canary   = false
-    enrich_alerts          = false
     alert_on_tampering     = false
     alert_email            = null
+    alert_quiet_seconds    = 0
   }
 
   assert {
@@ -139,30 +153,23 @@ run "s3_only_without_formatter" {
     error_message = "Only the data-event rule should exist."
   }
   assert {
-    condition     = aws_cloudwatch_event_target.this["canary-access"].arn == aws_sns_topic.alerts.arn && length(aws_lambda_function.formatter) == 0
-    error_message = "Without enrich_alerts the rule must publish straight to SNS."
-  }
-  assert {
-    # A JSON object, one key per line: the only format that EventBridge both
-    # accepts and delivers readably (tested in a real account).
-    condition = (
-      jsondecode(aws_cloudwatch_event_target.this["canary-access"].input_transformer[0].input_template)["Source IP"] == "<ip>"
-      && strcontains(aws_cloudwatch_event_target.this["canary-access"].input_transformer[0].input_template, "\n  \"User agent\": \"<ua>\",\n")
-    )
-    error_message = "Input template must be a multi-line JSON object with quoted placeholders."
-  }
-  assert {
-    condition     = strcontains(aws_cloudwatch_event_target.this["canary-access"].input_transformer[0].input_template, "<aws.events.rule-name>")
-    error_message = "Input template should name the rule."
-  }
-  assert {
-    condition     = strcontains(aws_sns_topic_policy.alerts.policy, "events.amazonaws.com")
-    error_message = "Topic policy must let EventBridge publish."
+    condition     = aws_lambda_function.formatter.environment[0].variables.QUIET_SECONDS == "0"
+    error_message = "A quiet period of 0 must reach the formatter."
   }
   assert {
     condition     = length(aws_sns_topic_subscription.email) == 0
     error_message = "No email subscription expected when alert_email is null."
   }
+}
+
+run "quiet_period_is_validated" {
+  command = plan
+
+  variables {
+    alert_quiet_seconds = 121
+  }
+
+  expect_failures = [var.alert_quiet_seconds]
 }
 
 run "recon_rules_use_management_event_state" {

@@ -17,7 +17,7 @@ spec.loader.exec_module(e2e)
 
 CFG = {
     "region": "us-east-1", "account_id": "111122223333", "partition": "aws",
-    "enrich_alerts": True, "alert_on_tampering": True, "alert_on_recon": False,
+    "alert_quiet_seconds": 30, "alert_on_tampering": True, "alert_on_recon": False,
     "trail_log_management_events": False,
     "trail_name": "data-events-audit", "trail_arn": "arn:aws:cloudtrail:us-east-1:111122223333:trail/data-events-audit",
     "trail_bucket": "data-events-audit-logs-0a1b2c3d",
@@ -71,42 +71,58 @@ class Plan(unittest.TestCase):
         self.assertTrue(all(callable(c.action) for c in e2e.plan_checks(dict(CFG, alert_on_recon=True), "r")))
 
 
+def alert(*events, subject="HoneyTrail: S3 canary accessed by eve (role Admin) from 1.2.3.4"):
+    doc = {"source": "honeytrail", "summary": "S3 canary accessed", "actor": {}, "source_ip": "1.2.3.4",
+           "first_seen": "t", "last_seen": "t", "count": len(events), "events": list(events)}
+    return subject, json.dumps(doc)
+
+
 class Matching(unittest.TestCase):
     def setUp(self):
         self.get = e2e.Check("s3-get", "access", "", event_name="GetObject", resource="bucket-a", request_id="REQ1")
         self.ua = e2e.Check("s3-ua", "access", "", event_name="GetObject", resource="bucket-a", request_id="REQ2")
+        self.tamper = e2e.Check("lambda-tamper", "tamper", "", event_name="UpdateFunctionConfiguration",
+                                resource="GetAccessKeyForBackups", request_id="REQ9")
         self.neg = e2e.Check("neg", "negative", "", expect_alert=False, event_name="ListObjects",
                              resource="log-bucket", request_id="REQ3")
         self.probe = e2e.Check("pipeline-listener", "pipeline", "", token="e2e-run-x")
-        self.checks = [self.get, self.ua, self.neg, self.probe]
+        self.checks = [self.get, self.ua, self.tamper, self.neg, self.probe]
 
     def test_envelope_parsing(self):
         body = json.dumps({"Type": "Notification", "Subject": "S", "Message": "M"})
         self.assertEqual(e2e.parse_notification(body), ("S", "M"))
         self.assertEqual(e2e.parse_notification("plain text"), (None, "plain text"))
 
-    def test_request_id_wins(self):
-        c, how = e2e.match_alert("HoneyTrail: GetObject on bucket-a/x (Success)", "Request ID: REQ2", self.checks)
-        self.assertEqual((c.id, how), ("s3-ua", "request-id"))
+    def test_one_alert_matches_every_event_inside(self):
+        subject, message = alert({"eventName": "GetObject", "requestID": "REQ2"},
+                                 {"eventName": "GetObject", "requestID": "REQ1"},
+                                 {"eventName": "PreflightRequest", "requestID": "OTHER", "userAgent": "Mozilla"})
+        matched, rest = e2e.match_alerts(subject, message, self.checks)
+        self.assertEqual([(c.id, how) for c, how, _ in matched], [("s3-ua", "request-id"), ("s3-get", "request-id")])
+        self.assertEqual([r["event"] for r in rest], ["PreflightRequest OTHER"])
 
-    def test_token(self):
-        c, how = e2e.match_alert("start", "A HoneyTrail end-to-end test (e2e-run-x) starts now", self.checks)
-        self.assertEqual((c.id, how), ("pipeline-listener", "token"))
+    def test_loose_match_handles_lambda_version_suffix(self):
+        subject, message = alert({"eventName": "UpdateFunctionConfiguration20150331v2", "requestID": "X",
+                                  "requestParameters": {"functionName": "GetAccessKeyForBackups"}})
+        matched, _ = e2e.match_alerts(subject, message, self.checks)
+        self.assertEqual([(c.id, how) for c, how, _ in matched], [("lambda-tamper", "event-name")])
 
-    def test_loose_match_only_for_expected_alerts(self):
-        c, how = e2e.match_alert(None, "GetObject bucket-a", self.checks)
-        self.assertEqual((c.id, how), ("s3-get", "event-name"))
-        c, _ = e2e.match_alert(None, "ListObjects log-bucket", self.checks)
-        self.assertIsNone(c, "a negative control must only match by request ID")
+    def test_negative_controls_only_match_by_request_id(self):
+        _, message = alert({"eventName": "ListObjects", "requestID": "X", "resources": [{"ARN": "arn:aws:s3:::log-bucket"}]})
+        self.assertEqual(e2e.match_alerts("s", message, self.checks)[0], [])
+        _, message = alert({"eventName": "ListObjects", "requestID": "REQ3"})
+        self.assertIs(e2e.match_alerts("s", message, self.checks)[0][0][0], self.neg)
 
-    def test_negative_matched_by_request_id(self):
-        c, _ = e2e.match_alert(None, "Request ID: REQ3", self.checks)
-        self.assertIs(c, self.neg)
+    def test_plain_messages_match_by_token(self):
+        matched, _ = e2e.match_alerts("start", "A HoneyTrail end-to-end test (e2e-run-x) starts now", self.checks)
+        self.assertEqual([(c.id, how) for c, how, _ in matched], [("pipeline-listener", "token")])
+        matched, rest = e2e.match_alerts("ALARM: other", "unrelated", self.checks)
+        self.assertEqual((matched, len(rest)), ([], 1))
 
     def test_already_matched_checks_are_skipped(self):
         self.get.status = "ALERTED"
-        c, _ = e2e.match_alert(None, "Request ID: REQ1", self.checks)
-        self.assertIsNone(c)
+        _, message = alert({"eventName": "GetObject", "requestID": "REQ1"})
+        self.assertEqual(e2e.match_alerts("s", message, self.checks)[0], [])
 
 
 class Verdicts(unittest.TestCase):
@@ -139,36 +155,23 @@ class Verdicts(unittest.TestCase):
 
 
 class Formats(unittest.TestCase):
-    def test_enriched(self):
+    def test_good_alert(self):
+        subject, message = alert({"eventName": "GetObject", "userAgent": f"Boto3 {e2e.UA_PROBE}"})
+        doc = e2e.alert_document(message)
         c = e2e.Check("s3-ua-quote", "access", "")
-        good = f"Source IP: 1.2.3.4\nUser agent: Boto3 {e2e.UA_PROBE}\nRaw CloudTrail record:"
-        self.assertEqual(e2e.alert_format_notes(True, "HoneyTrail: GetObject on b (Success)", good, c), [])
-        notes = e2e.alert_format_notes(True, "AWS Notification Message", "Source IP: x", c)
+        self.assertEqual(e2e.alert_format_notes(subject, doc, doc["events"][0], c), [])
+
+    def test_problems_are_reported(self):
+        _, message = alert({"eventName": "GetObject", "userAgent": "Boto3"})
+        doc = e2e.alert_document(message)
+        del doc["summary"]
+        notes = e2e.alert_format_notes("AWS Notification Message", doc, doc["events"][0], e2e.Check("s3-ua-quote", "access", ""))
         self.assertEqual(len(notes), 3)
 
-    def direct(self, **fields):
-        doc = {"HoneyTrail canary alert": "ht-e2e-canary-access", "Event": "GetObject (s3.amazonaws.com)",
-               "Source IP": "1.2.3.4", "User agent": "aws-cli", **fields}
-        return json.dumps(doc, indent=2)
-
-    def test_direct_ok(self):
-        self.assertEqual(e2e.alert_format_notes(False, None, self.direct(), e2e.Check("a", "access", "")), [])
-
-    def test_direct_flags_quoted_string_format(self):
-        notes = e2e.alert_format_notes(False, None, '"HoneyTrail canary alert\\n\\nEvent: GetObject"', e2e.Check("a", "access", ""))
-        self.assertEqual(notes, ["WARN: alert text does not look like the HoneyTrail template"])
-        notes = e2e.alert_format_notes(False, None, "plain text", e2e.Check("a", "access", ""))
-        self.assertEqual(notes, ["WARN: direct alert is not the expected JSON document"])
-
-    def test_direct_user_agent_probe_is_compared_unescaped(self):
-        c = e2e.Check("s3-ua-quote", "access", "")
-        self.assertEqual(e2e.alert_format_notes(False, None, self.direct(**{"User agent": f"Boto3 {e2e.UA_PROBE}"}), c), [])
-        self.assertEqual(len(e2e.alert_format_notes(False, None, self.direct(**{"User agent": "Boto3"}), c)), 1)
-
-    def test_direct_reports_empty_and_unfilled_fields(self):
-        notes = e2e.alert_format_notes(False, None, self.direct(**{"Access key": "", "Identity": "AWSService <who>"}),
-                                       e2e.Check("a", "access", ""))
-        self.assertEqual(notes, ["WARN: placeholders not filled: Identity", "INFO: empty in this event: Access key"])
+    def test_only_honeytrail_documents_are_parsed(self):
+        self.assertIsNone(e2e.alert_document("plain text"))
+        self.assertIsNone(e2e.alert_document(json.dumps({"AlarmName": "x"})))
+        self.assertIsNotNone(e2e.alert_document(alert({"eventName": "GetObject"})[1]))
 
 
 class ManagementCoverage(unittest.TestCase):

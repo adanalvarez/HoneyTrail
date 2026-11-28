@@ -21,7 +21,7 @@ terraform init
 terraform apply -var-file=tests/e2e/test.tfvars -var alert_email=you@example.com
 ```
 
-Confirm the subscription email.
+Confirm the subscription email, then wait about 10 minutes: a new trail can miss calls made in its first minutes.
 
 **2. Preflight.** This makes read-only checks and triggers nothing:
 
@@ -31,22 +31,13 @@ python3 tests/e2e/run_e2e.py --preflight-only
 
 The `preflight-management-trail` line shows whether a trail logs management events. Tamper and recon alerts need one. If none is found, redeploy with `-var trail_log_management_events=true`. That is free when no other trail in the region logs management events.
 
-**3. Full run.** It takes about 4–10 minutes. `--deep` adds up to 20 minutes, but only when an alert is missing:
+**3. Full run.** It takes about 5–10 minutes, because alerts wait until the caller has gone quiet. `--deep` adds up to 20 minutes, but only when an alert is missing:
 
 ```
 python3 tests/e2e/run_e2e.py --deep
 ```
 
-**4. Direct mode.** Run it again without the formatter Lambda:
-
-```
-terraform apply -var-file=tests/e2e/test.tfvars -var alert_email=you@example.com -var enrich_alerts=false
-python3 tests/e2e/run_e2e.py --deep
-```
-
-Switching modes can leave a few of Terraform's own refresh events in the dead-letter queue, and the delivery-failure alarm will email about them. The run reports them as a preflight warning and does not count them as failures. Purge the queue afterwards with `aws sqs purge-queue`.
-
-**5. Clean up.**
+**4. Clean up.**
 
 ```
 python3 tests/e2e/run_e2e.py --cleanup   # only if a run was interrupted
@@ -67,17 +58,19 @@ Each run writes a JSON report to `.build/e2e/`.
 | Group | Checks | Passes when |
 |---|---|---|
 | pipeline | A message published to the topic reaches the listener; forcing the delivery-failure alarm into ALARM sends a notification | Both messages arrive |
-| access | S3 `GetObject` (content must be the fake CSV), `HeadObject`, `ListObjectsV2`, `GetObject` on a missing key, `PutObject`/`DeleteObject`, `GetObject` with a user agent containing `"` and `<>`; DynamoDB `GetItem`, `Scan` (must return seeded items), `Query`, `BatchGetItem`, PartiQL, `PutItem`/`DeleteItem`; Lambda `Invoke` without and with a ticket (the decoy must answer correctly) and on `$LATEST` | One alert per call, matched by request ID, with the expected content |
-| tamper | Same-value updates: S3 `PutPublicAccessBlock`, DynamoDB `UpdateTable`, Lambda `UpdateFunctionConfiguration`, `UpdateTrail` | One alert per call (SKIP if no management trail) |
-| recon | `GetFunction`, `DescribeTable`, `GetEventSelectors` (only when `alert_on_recon`) | One alert per call (SKIP if no trail logs read events) |
+| access | S3 `GetObject` (content must be the fake CSV), `HeadObject`, `ListObjectsV2`, `GetObject` on a missing key, `PutObject`/`DeleteObject`, `GetObject` with a user agent containing `"` and `<>`; DynamoDB `GetItem`, `Scan` (must return seeded items), `Query`, `BatchGetItem`, PartiQL, `PutItem`/`DeleteItem`; Lambda `Invoke` without and with a ticket (the decoy must answer correctly) and on `$LATEST` | Every call shows up in an alert, matched by request ID, with the expected content |
+| tamper | Same-value updates: S3 `PutPublicAccessBlock`, DynamoDB `UpdateTable`, Lambda `UpdateFunctionConfiguration`, `UpdateTrail` | Every call shows up in an alert (SKIP if no management trail) |
+| recon | `GetFunction`, `DescribeTable`, `GetEventSelectors` (only when `alert_on_recon`) | Every call shows up in an alert (SKIP if no trail logs read events) |
 | negative | `ListObjectsV2` on the log bucket; `DescribeTable` when recon is off | **No** alert |
-| health | No new dead-letter messages during the run, formatter errors = 0, EventBridge `FailedInvocations` = 0 | All zero |
+| health | No new dead-letter messages during the run, formatter errors = 0, EventBridge `FailedInvocations` = 0; how many alerts the calls were grouped into (INFO) | All zero |
 
 ## Last verified result
 
-2026-11-27, in an AWS Organizations member account whose organization trail logs management events:
-- **Formatter mode:** every check passed.
-- **Direct mode:** every check passed.
+2026-11-28, in an AWS Organizations member account whose organization trail logs management events:
+- Every check passed: 34 PASS, 0 FAIL.
+- With the formatter triggered by SQS, the test's 25 calls arrived as 3 emails.
+- After the formatter moved to a once-a-minute schedule with a quiet period, a 5-call S3 burst arrived as one email about 75 seconds later. The full run has not been repeated on this design yet.
+- Runs started within about 2 minutes of creating the trail lost one S3 call each; runs on an older stack lost none.
 
 These checks answered the questions left open by the v2 rewrite, and they now guard against regressions:
 
@@ -87,11 +80,10 @@ These checks answered the questions left open by the v2 rewrite, and they now gu
 | Do qualified Lambda ARNs match? | `lambda-invoke-qualified` | Yes |
 | Are the tamper event names right? | `*-tamper` | Yes. The organization trail delivered them in about 30 s. |
 | Does the Go decoy run on arm64? | `lambda-invoke*` | Yes, with the expected answers |
-| What do direct-mode alerts show for fields missing from the event? | `INFO` notes | An empty string |
 
-Bugs this test found, both fixed:
+Bugs and problems this test found, all fixed:
 - **DynamoDB and Lambda data events were never logged.** Their selectors combined `Equals` and `StartsWith` on one field.
-- **Direct-mode alerts arrived as one quoted line with literal `\n`.** EventBridge accepts only JSON templates.
+- **Alerts sent by EventBridge alone arrived as one quoted line with literal `\n`.** EventBridge accepts only JSON templates. That mode was later removed, because it cannot group calls.
 
 ## Reading the result
 
@@ -114,3 +106,6 @@ The script calls these APIs:
 - SNS: `Publish`, `Subscribe`, `Unsubscribe`, `ListSubscriptionsByTopic`
 - SQS: `CreateQueue`, `DeleteQueue`, `GetQueueAttributes`, `SetQueueAttributes`, `ReceiveMessage`, `DeleteMessage`, `ListQueues`
 - CloudWatch: `SetAlarmState`, `GetMetricStatistics`
+- **One email per API call**: about 13 emails for one S3 console download. Calls are now grouped per caller.
+- **An SQS trigger split even a two-call burst into two emails**, because SQS reads with at least two parallel pollers. The formatter now runs once a minute on a schedule and waits for the caller to go quiet.
+- **Long subjects lost the caller and source IP** (SNS allows 100 characters, and SSO role names are long). Subjects now shrink the description first and always keep the IP.

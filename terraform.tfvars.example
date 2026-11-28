@@ -18,7 +18,7 @@ trail_name            = "data-events-audit"
 name_prefix           = "security-audit"
 
 # Alerting
-enrich_alerts      = true  # readable alerts via a small Lambda; false = EventBridge-only, shorter alerts
+alert_quiet_seconds = 30 # one email per caller session; lower = faster, more emails
 alert_on_tampering = true  # needs a trail logging management events (e.g. your organization trail)
 alert_on_recon     = false # read-only recon on the canaries; noisy with security scanners and every terraform plan
 

@@ -1,6 +1,8 @@
-# CloudTrail -> EventBridge rules -> SNS topic (directly, or through the
-# formatter Lambda). Failed deliveries land in an SQS queue and raise an
-# alarm on the same topic, so a broken pipeline is never silent.
+# CloudTrail -> EventBridge rules -> SQS buffer -> formatter Lambda (once a
+# minute) -> SNS. The buffer lets the formatter group a caller's calls into one
+# alert (a single console download is ~10 API calls). Events that cannot be delivered or
+# formatted land in the dead-letter queue and raise an alarm on the same topic,
+# so a broken pipeline is never silent.
 
 locals {
   cloudtrail_api = "AWS API Call via CloudTrail"
@@ -100,27 +102,6 @@ locals {
   ) : {}
 
   rules = merge(local.data_rules, local.tamper_rules, local.recon_rules)
-
-  # Used when enrich_alerts = false. Tested against EventBridge: templates must
-  # be JSON; a JSON *string* is delivered quoted with literal "\n", while a JSON
-  # object keeps this one-key-per-line layout, escapes quotes in values and
-  # turns missing fields into "". Not built with jsonencode(), which would
-  # escape the <placeholders>.
-  direct_alert_template = <<-EOT
-    {
-      "HoneyTrail canary alert": "<aws.events.rule-name>",
-      "Event": "<event> (<source>)",
-      "Time": "<time>",
-      "Account": "<account> / <region>",
-      "Identity": "<idtype> <who>",
-      "Access key": "<key>",
-      "Source IP": "<ip>",
-      "User agent": "<ua>",
-      "Event ID": "<eventid>",
-      "Request ID": "<reqid>",
-      "Full record": "s3://${aws_s3_bucket.trail.id}/AWSLogs/<account>/CloudTrail/<region>/"
-    }
-  EOT
 }
 
 # --- SNS topic ------------------------------------------------------------------
@@ -141,27 +122,17 @@ resource "aws_sns_topic_policy" "alerts" {
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = concat(
-      var.enrich_alerts ? [] : [{
-        Sid       = "AllowHoneyTrailRules"
-        Effect    = "Allow"
-        Principal = { Service = "events.amazonaws.com" }
-        Action    = "sns:Publish"
-        Resource  = aws_sns_topic.alerts.arn
-        Condition = { ArnEquals = { "aws:SourceArn" = [for r in aws_cloudwatch_event_rule.this : r.arn] } }
-      }],
-      [{
-        Sid       = "AllowDeliveryFailureAlarm"
-        Effect    = "Allow"
-        Principal = { Service = "cloudwatch.amazonaws.com" }
-        Action    = "sns:Publish"
-        Resource  = aws_sns_topic.alerts.arn
-        Condition = {
-          ArnEquals    = { "aws:SourceArn" = aws_cloudwatch_metric_alarm.delivery_failed.arn }
-          StringEquals = { "aws:SourceAccount" = local.account_id }
-        }
-      }],
-    )
+    Statement = [{
+      Sid       = "AllowDeliveryFailureAlarm"
+      Effect    = "Allow"
+      Principal = { Service = "cloudwatch.amazonaws.com" }
+      Action    = "sns:Publish"
+      Resource  = aws_sns_topic.alerts.arn
+      Condition = {
+        ArnEquals    = { "aws:SourceArn" = aws_cloudwatch_metric_alarm.delivery_failed.arn }
+        StringEquals = { "aws:SourceAccount" = local.account_id }
+      }
+    }]
   })
 }
 
@@ -181,34 +152,45 @@ resource "aws_cloudwatch_event_rule" "this" {
 resource "aws_cloudwatch_event_target" "this" {
   for_each = local.rules
   rule     = aws_cloudwatch_event_rule.this[each.key].name
-  arn      = var.enrich_alerts ? aws_lambda_function.formatter[0].arn : aws_sns_topic.alerts.arn
+  arn      = aws_sqs_queue.buffer.arn
 
   dead_letter_config {
     arn = aws_sqs_queue.dlq.arn
   }
 
-  dynamic "input_transformer" {
-    for_each = var.enrich_alerts ? [] : [1]
-    content {
-      input_paths = {
-        event   = "$.detail.eventName"
-        source  = "$.detail.eventSource"
-        time    = "$.detail.eventTime"
-        account = "$.detail.recipientAccountId"
-        region  = "$.detail.awsRegion"
-        idtype  = "$.detail.userIdentity.type"
-        who     = "$.detail.userIdentity.arn"
-        key     = "$.detail.userIdentity.accessKeyId"
-        ip      = "$.detail.sourceIPAddress"
-        eventid = "$.detail.eventID"
-        reqid   = "$.detail.requestID"
-        ua      = "$.detail.userAgent"
-      }
-      input_template = trimspace(local.direct_alert_template)
-    }
-  }
+  depends_on = [aws_sqs_queue_policy.buffer]
+}
 
-  depends_on = [aws_sns_topic_policy.alerts, aws_lambda_permission.formatter]
+# --- Buffer: lets the formatter group a caller's calls into one alert -------------
+
+resource "aws_sqs_queue" "buffer" {
+  name                       = "${var.name_prefix}-alert-events"
+  sqs_managed_sse_enabled    = true
+  visibility_timeout_seconds = 120    # the formatter also sets this when it reads
+  message_retention_seconds  = 345600 # 4 days
+
+  # Each run that reads an event counts as a receive: holding an active caller
+  # uses up to ~5, failed publishing the rest. Then the event moves to the DLQ (alarm).
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = aws_sqs_queue.dlq.arn
+    maxReceiveCount     = 10
+  })
+}
+
+resource "aws_sqs_queue_policy" "buffer" {
+  queue_url = aws_sqs_queue.buffer.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid       = "AllowHoneyTrailRules"
+      Effect    = "Allow"
+      Principal = { Service = "events.amazonaws.com" }
+      Action    = "sqs:SendMessage"
+      Resource  = aws_sqs_queue.buffer.arn
+      Condition = { ArnEquals = { "aws:SourceArn" = [for r in aws_cloudwatch_event_rule.this : r.arn] } }
+    }]
+  })
 }
 
 # --- Delivery failures ------------------------------------------------------------

@@ -47,7 +47,6 @@ REPORT_DIR = REPO / ".build" / "e2e"
 TEMP_PREFIX = "honeytrail-e2e-"
 UA_PROBE = 'honeytrail-e2e "quoted" <angle>'
 GROUPS = ("pipeline", "access", "tamper", "recon", "negative")
-DIRECT_PLACEHOLDERS = re.compile(r"<(event|source|time|account|region|idtype|who|key|ip|ua|eventid|reqid)>")
 
 
 # --- Checks -------------------------------------------------------------------
@@ -325,49 +324,67 @@ def parse_notification(body):
     return None, body
 
 
-def match_alert(subject, message, checks):
-    """Find the check that caused an alert: by request ID or token first, then
-    (positive checks only) by event name + resource."""
-    text = f"{subject or ''}\n{message}"
+def alert_document(message):
+    """The formatter's machine-readable alert (what non-email subscribers get), or None."""
+    try:
+        doc = json.loads(message)
+    except (TypeError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) and doc.get("source") == "honeytrail" and isinstance(doc.get("events"), list) else None
+
+
+def match_alerts(subject, message, checks):
+    """Attribute an alert to checks. A HoneyTrail alert groups several events
+    (one per API call), so each event is matched on its own: by request ID
+    first, then (positive checks only) by event name + resource.
+    Returns ([(check, how, event)], [unattributed items])."""
+    doc = alert_document(message)
+    if doc is None:  # test probe, alarm notification, anything else: one message, one check
+        c, how = _match_text(f"{subject or ''}\n{message}", checks)
+        return ([(c, how, None)], []) if c else ([], [{"subject": subject, "message": str(message)[:500]}])
+    matched, unattributed = [], []
+    for event in doc["events"]:
+        c, how = _match_event(event, checks, {id(m[0]) for m in matched})
+        if c:
+            matched.append((c, how, event))
+        else:
+            unattributed.append({"subject": subject, "event": f"{event.get('eventName')} {event.get('requestID')}",
+                                 "userAgent": str(event.get("userAgent"))[:80]})
+    return matched, unattributed
+
+
+def _match_text(text, checks):
     for c in checks:
         if c.status == "PENDING" and any(t and t in text for t in (c.request_id, c.token)):
             return c, "request-id" if c.request_id and c.request_id in text else "token"
-    for c in checks:
-        if (c.status == "PENDING" and c.expect_alert and c.group not in ("pipeline", "preflight")
-                and c.event_name and c.event_name in text and c.resource and c.resource in text):
+    return None, None
+
+
+def _match_event(event, checks, taken):
+    free = [c for c in checks if c.status == "PENDING" and id(c) not in taken]
+    for c in free:
+        if c.request_id and c.request_id == event.get("requestID"):
+            return c, "request-id"
+    text = json.dumps(event, default=str)
+    for c in free:
+        if (c.expect_alert and c.group not in ("pipeline", "preflight") and c.event_name
+                and str(event.get("eventName", "")).startswith(c.event_name) and c.resource and c.resource in text):
             return c, "event-name"
     return None, None
 
 
-def alert_format_notes(enriched, subject, message, check):
+def alert_format_notes(subject, doc, event, check):
     """Content problems in an alert that did arrive."""
+    if check.group in ("pipeline", "preflight") or doc is None:
+        return []
     notes = []
-    if check.group in ("pipeline", "preflight"):
-        return notes
-    if enriched:
-        if not (subject or "").startswith("HoneyTrail: "):
-            notes.append(f"WARN: unexpected subject {subject!r}")
-        for needed in ("Source IP:", "Raw CloudTrail record:"):
-            if needed not in message:
-                notes.append(f"WARN: alert has no '{needed}'")
-        if check.id == "s3-ua-quote" and UA_PROBE not in message:
-            notes.append("WARN: user agent with quotes is missing or altered in the alert")
-    else:
-        # Direct mode delivers a small JSON document, one field per line.
-        try:
-            fields = json.loads(message)
-        except ValueError:
-            return notes + ["WARN: direct alert is not the expected JSON document"]
-        if not isinstance(fields, dict) or "HoneyTrail canary alert" not in fields or "\n" not in message:
-            return notes + ["WARN: alert text does not look like the HoneyTrail template"]
-        if check.id == "s3-ua-quote" and fields.get("User agent", "").find(UA_PROBE) < 0:
-            notes.append("WARN: user agent with quotes is missing or altered in the alert")
-        unfilled = sorted(k for k, v in fields.items() if DIRECT_PLACEHOLDERS.search(str(v)))
-        empty = sorted(k for k, v in fields.items() if v in ("", " "))
-        if unfilled:
-            notes.append("WARN: placeholders not filled: " + ", ".join(unfilled))
-        if empty:
-            notes.append("INFO: empty in this event: " + ", ".join(empty))
+    if not (subject or "").startswith("HoneyTrail: "):
+        notes.append(f"WARN: unexpected email subject {subject!r}")
+    missing = [k for k in ("summary", "actor", "source_ip", "count", "first_seen") if k not in doc]
+    if missing:
+        notes.append("WARN: alert JSON lacks " + ", ".join(missing))
+    if check.id == "s3-ua-quote" and UA_PROBE not in str((event or {}).get("userAgent", "")):
+        notes.append("WARN: user agent with quotes is missing or altered in the alert")
     return notes
 
 
@@ -425,6 +442,7 @@ class Ctx:
         self.temporary = {}  # filled by remember()/forget() as the checks run
         self.alarm_touched = False
         self.dlq_baseline = 0  # set by preflight
+        self.alerts = []  # HoneyTrail alerts received: subject and number of events
         self.queue_url = self.subscription_arn = None
         retry = Config(retries={"max_attempts": 5, "mode": "standard"})
         ua = retry.merge(Config(user_agent_extra=UA_PROBE))
@@ -518,7 +536,7 @@ def preflight(ctx):
 
     def dlq():
         # Remembered so that health() only counts failures from this run
-        # (switching enrich_alerts, for example, can leave a few behind).
+        # (a redeploy, for example, can leave a few behind).
         ctx.dlq_baseline = dlq_depth(ctx)
         if ctx.dlq_baseline == 0:
             return "PASS", None
@@ -526,11 +544,13 @@ def preflight(ctx):
                         f"this run; purge with: aws sqs purge-queue --queue-url {cfg['dlq_url']})")
 
     def formatter():
-        if not cfg.get("formatter_function"):
-            return "INFO", "enrich_alerts = false (EventBridge-only alerts)"
         fc = cl["lambda_"].get_function_configuration(FunctionName=cfg["formatter_function"])
-        ok = fc.get("State") == "Active" and fc.get("LastUpdateStatus") in (None, "Successful")
-        return ("PASS" if ok else "FAIL"), f"{fc.get('Runtime')} {fc.get('State')}/{fc.get('LastUpdateStatus')}"
+        rule = cl["events"].describe_rule(Name=cfg["formatter_schedule_rule"])
+        quiet = (fc.get("Environment") or {}).get("Variables", {}).get("QUIET_SECONDS")
+        ok = (fc.get("State") == "Active" and fc.get("LastUpdateStatus") in (None, "Successful")
+              and rule.get("State") == "ENABLED")
+        return ("PASS" if ok else "FAIL"), (f"{fc.get('Runtime')} {fc.get('State')}/{fc.get('LastUpdateStatus')}, "
+                                            f"schedule {rule.get('ScheduleExpression')} {rule.get('State')}, quiet period {quiet}s")
 
     check("preflight-trail", f"Trail {cfg['trail_name']} is logging", trail_logging)
     check("preflight-rules", "EventBridge rules exist with the right state", rules)
@@ -579,20 +599,25 @@ def detect_management_trails(ctx):
             "summary": summary}
 
 
-def wait_for_alerts(ctx, checks, timeout, grace, enriched):
+def wait_for_alerts(ctx, checks, timeout, grace):
     """Poll the listener until every expected alert arrived (and at least
     `grace` seconds passed for the negative controls), or until timeout."""
     unattributed = []
     start = time.time()
     while time.time() - start < timeout:
         for subject, message in ctx.receive():
-            c, how = match_alert(subject, message, checks)
-            if not c:
-                unattributed.append({"subject": subject, "message": message[:500]})
-                continue
-            c.status, c.matched_by, c.alert_subject, c.alert_excerpt = "ALERTED", how, subject, message[:3000]
-            c.notes.extend(alert_format_notes(enriched, subject, message, c))
-            print(f"  alert after {int(time.time() - start):>3}s: {c.id} ({how})")
+            doc = alert_document(message)
+            if doc is not None:
+                ctx.alerts.append({"subject": subject, "events": len(doc["events"])})
+            matched, rest = match_alerts(subject, message, checks)
+            unattributed += rest
+            for c, how, event in matched:
+                c.status, c.matched_by, c.alert_subject = "ALERTED", how, subject
+                c.alert_excerpt = json.dumps(event, default=str)[:3000] if event else str(message)[:3000]
+                c.notes.extend(alert_format_notes(subject, doc, event, c))
+            if matched:
+                ids = ", ".join(c.id for c, _, _ in matched)
+                print(f"  alert after {int(time.time() - start):>3}s: {ids}" + (f"  [{subject}]" if doc else ""))
         pending = [c for c in checks if c.status == "PENDING" and c.expect_alert]
         if not pending and time.time() - start >= grace:
             break
@@ -714,6 +739,13 @@ def health(ctx):
     if any(failed.values()):
         c.notes.append("failed: " + ", ".join(f"{k}={v}" for k, v in failed.items() if v))
     out.append(c)
+
+    events = sum(a["events"] for a in ctx.alerts)
+    c = Check("health-grouping", "health", "Calls are grouped into few alerts", expect_alert=False, status="INFO")
+    c.notes.append(f"{len(ctx.alerts)} alert(s) for {events} canary call(s), "
+                   f"quiet period {cfg.get('alert_quiet_seconds')}s")
+    c.notes += [f"{a['events']:>3} call(s): {a['subject']}" for a in ctx.alerts[:10]]
+    out.append(c)
     return out
 
 
@@ -766,7 +798,10 @@ def print_report(checks, unattributed):
     if unattributed:
         print(f"\n{len(unattributed)} alert(s) not caused by a check (your own deploy, other activity, or a matching problem):")
         for u in unattributed[:10]:
-            print(f"  - {u['subject'] or u['message'][:100]!r}")
+            if "event" in u:
+                print(f"  - {u['event']} ({u['userAgent'][:50]})")
+            else:
+                print(f"  - {u['subject'] or u['message'][:100]!r}")
     counts = {s: sum(c.status == s for c in checks) for s in ("PASS", "WARN", "SKIP", "FAIL")}
     print("\n" + "  ".join(f"{k}: {v}" for k, v in counts.items()))
     return counts
@@ -836,12 +871,12 @@ def main(argv=None):
             err = f" -> {c.call_error}" if c.call_error else ""
             print(f"  triggered {c.id}{err}")
             if c.id == "pipeline-listener":  # make sure we can hear alerts before going on
-                unattributed += wait_for_alerts(ctx, [c], 120, 0, cfg["enrich_alerts"])
+                unattributed += wait_for_alerts(ctx, [c], 120, 0)
                 if c.status != "ALERTED":
                     print("Stopped: the test listener received nothing from the alert topic.")
                     return 2
         print(f"\nWaiting up to {args.timeout}s for alerts...")
-        unattributed += wait_for_alerts(ctx, checks, args.timeout, args.grace, cfg["enrich_alerts"])
+        unattributed += wait_for_alerts(ctx, checks, args.timeout, args.grace)
         finalize(checks, mgmt, args.timeout)
         if args.deep:
             diagnose(ctx, checks, args.deep_wait)

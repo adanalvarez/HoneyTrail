@@ -32,7 +32,7 @@ output "e2e_config" {
     region                      = local.region
     account_id                  = local.account_id
     partition                   = local.partition
-    enrich_alerts               = var.enrich_alerts
+    alert_quiet_seconds         = var.alert_quiet_seconds
     alert_on_tampering          = var.alert_on_tampering
     alert_on_recon              = var.alert_on_recon
     trail_log_management_events = var.trail_log_management_events
@@ -43,7 +43,8 @@ output "e2e_config" {
     dlq_url                     = aws_sqs_queue.dlq.url
     alarm_name                  = aws_cloudwatch_metric_alarm.delivery_failed.alarm_name
     rule_names                  = { for k, r in aws_cloudwatch_event_rule.this : k => r.name }
-    formatter_function          = var.enrich_alerts ? aws_lambda_function.formatter[0].function_name : null
+    formatter_function          = aws_lambda_function.formatter.function_name
+    formatter_schedule_rule     = aws_cloudwatch_event_rule.formatter_schedule.name
     s3 = var.enable_s3_canary ? {
       bucket = aws_s3_bucket.canary[0].id
       key    = aws_s3_object.canary[0].key

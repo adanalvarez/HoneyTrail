@@ -17,10 +17,15 @@ variable "alert_email" {
   }
 }
 
-variable "enrich_alerts" {
-  description = "true: a small Lambda formats each alert (subject line, every field, IP lookup links, raw event). false: EventBridge sends a short JSON alert (one field per line, generic subject) with no code involved."
-  type        = bool
-  default     = true
+variable "alert_quiet_seconds" {
+  description = "Alerts are sent once a minute, one per caller and source IP. A caller whose last call is more recent than this is held for the next run (at most 4 minutes), so one session arrives as ONE email. 0 = send at the next run regardless."
+  type        = number
+  default     = 30
+
+  validation {
+    condition     = var.alert_quiet_seconds >= 0 && var.alert_quiet_seconds <= 120
+    error_message = "alert_quiet_seconds must be between 0 and 120."
+  }
 }
 
 variable "alert_on_tampering" {
